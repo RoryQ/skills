@@ -54,20 +54,24 @@ Spanner automatically retries the closure when a transaction is `Aborted` (e.g.,
 - **Do not swallow `Aborted` errors**: Return Spanner errors directly (or wrap with `%w` so `spanner.ErrCode` / `errors.As` still detects `codes.Aborted`). Returning a custom error that hides `codes.Aborted` breaks automatic retries!
 - **Keep closures fast**: Holding locks across slow work increases abort rates for all concurrent transactions touching those rows.
 
-### Optimistic Concurrency Control (`ReadLockMode`)
-By default, Spanner uses **pessimistic** locking (reads in RW transactions acquire shared locks). For read-heavy, low-contention transactions where you want to avoid read-lock blocking, use optimistic read lock mode:
+### Concurrency Control: `ReadLockMode` & `IsolationLevel`
+By default, Spanner uses **Serializable** isolation with **pessimistic** locking (reads in RW transactions acquire shared locks). You can tune both via `ReadWriteTransactionWithOptions`:
 
 ```go
 _, err := client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-    // Reads do not acquire locks; commit verifies no read rows changed (aborts & retries if they did).
+    // ...
     return nil
 }, spanner.TransactionOptions{
-    ReadLockMode: sppb.TransactionOptions_ReadWrite_OPTIMISTIC,
+    ReadLockMode:   sppb.TransactionOptions_ReadWrite_OPTIMISTIC,
+    IsolationLevel: sppb.TransactionOptions_REPEATABLE_READ,
+    TransactionTag: "checkout_reserve_inventory",
 })
 ```
-*Note*: Under high write contention on the same rows, pessimistic locking is usually better because optimistic locking causes more aborts at commit time.
 
-## 2. Stale Reads (Offloading Leader & Reducing Latency)
+- **`ReadLockMode`**: Use `OPTIMISTIC` for read-heavy, low-contention transactions (reads skip locks; commit validates no read rows changed and retries if they did). Keep `PESSIMISTIC` under high contention on the same rows to avoid commit-time abort storms.
+- **`IsolationLevel`**: Keep `SERIALIZABLE` (default) when phantom reads or strict external serializability matter (e.g., financial ledgers, uniqueness checks). Use `REPEATABLE_READ` when you need higher throughput under read-write contention and can tolerate phantom rows.
+
+## 2. Stale Reads & Directed Reads (Offloading Leader & Isolating Workloads)
 
 Strong reads must contact the Paxos leader and can wait behind in-flight read-write locks. Whenever your use case tolerates slight staleness (e.g., 5–15 seconds for dashboards, caches, search results, background jobs, multi-region reads), use a **bounded stale read**:
 
@@ -81,6 +85,7 @@ ro := client.Single().WithTimestampBound(spanner.MaxStaleness(10 * time.Second))
 
 - **Prefer `ExactStaleness(15 * time.Second)`** over `MaxStaleness` when you want predictable local-replica reads in multi-region instances or need a multi-use `ReadOnlyTransaction`.
 - **Never use stale reads** when read-your-own-writes or strict linearizability is required (e.g., immediately after a user mutates their own record, or financial/auth checks).
+- **Directed Reads (`DirectedReadOptions`)**: In multi-region instances, route stale/read-only queries to specific regions or read-only replicas (via `QueryOptions{DirectedReadOptions: ...}` or `ReadOptions{DirectedReadOptions: ...}`) to keep analytics/batch traffic off your primary OLTP replicas or pin reads to the nearest region.
 
 ## 3. Reducing Lock Contention & Aborts
 
@@ -108,9 +113,28 @@ ro := client.Single().WithTimestampBound(spanner.MaxStaleness(10 * time.Second))
 - **Use `txn.BatchUpdate` for multiple DML statements**: Sending N separate `txn.Update` calls adds N round-trips while holding locks. `BatchUpdate` pipelines them in a single RPC.
 - **Mind the transaction mutation limit**: Spanner caps a single RW transaction at **80,000 mutations** (including secondary index entries and `ON DELETE CASCADE` children!) and **100 MB** of data. Keep batches well below this (e.g., 500–2,000 rows per transaction).
 
-## 5. Bulk Operations: Partitioned DML (`PartitionedUpdate`)
+## 5. Bulk Operations: `BatchWrite` & Partitioned DML (`PartitionedUpdate`)
 
-For large backfills or bulk deletes that exceed normal transaction limits:
+### High-Throughput Bulk Ingestion (`client.BatchWrite`)
+Use `client.BatchWrite(ctx, mutationGroups)` when ingesting many independent batches of mutations (e.g., event ingestion, ETL loaders):
+
+```go
+iter := client.BatchWrite(ctx, mutationGroups) // []*spanner.MutationGroup
+err := iter.Do(func(r *sppb.BatchWriteResponse) error {
+    if r.Status.Code != int32(codes.OK) {
+        // Handle per-group failure (r.Indexes lists which groups this response covers)
+        return handlePartialFailure(r.Indexes, r.Status)
+    }
+    return nil
+})
+```
+
+- **Atomicity scope**: Mutations *within* a single `MutationGroup` commit atomically; *different* groups commit independently in unspecified order.
+- **Partial failures**: Always inspect `r.Status` and `r.Indexes` for every response — some groups can succeed while others fail.
+- **Must be idempotent**: `BatchWrite` is **not** replay-protected; use idempotent mutations (`InsertOrUpdate`, `Delete`) and avoid non-idempotent blind inserts without duplicate handling.
+
+### Bulk Set-Based Updates (`client.PartitionedUpdate`)
+For large SQL backfills or bulk deletes that exceed normal transaction limits:
 
 ```go
 rowCount, err := client.PartitionedUpdate(ctx, spanner.Statement{

@@ -7,6 +7,22 @@
 - **Multiplexed sessions**: Modern `cloud.google.com/go/spanner` uses multiplexed sessions by default, which dramatically reduces the need for manual `SessionPoolConfig` tuning. Avoid overriding `MinOpened`/`MaxOpened` unless profiling shows a specific bottleneck on an older client version.
 - **Always pass request-scoped `ctx` with a deadline** into every Spanner call so slow or stuck queries do not leak goroutines or hold locks indefinitely.
 
+## 1b. Observability & Workload Isolation (`RequestTag`, `TransactionTag`, `Priority`)
+
+Always tag hot queries/transactions and lower priority on background workloads:
+
+```go
+// Tag and deprioritize a background query
+iter := client.Single().QueryWithOptions(ctx, stmt, spanner.QueryOptions{
+    RequestTag: "billing_nightly_reconcile",
+    Priority:   sppb.RequestOptions_PRIORITY_LOW,
+})
+defer iter.Stop()
+```
+
+- **`RequestTag` / `TransactionTag`**: Surfaces directly in Query Insights, Lock Insights, and `SPANNER_SYS.QUERY_STATS` / `TXN_STATS` / `LOCK_STATS`, letting you trace CPU spikes and lock contention to an exact Go handler or job. Keep tag cardinality low (use operation names, never user IDs or timestamps).
+- **`Priority`**: Set `PRIORITY_LOW` on batch jobs, backfills, and analytics queries so Spanner prioritizes foreground OLTP traffic during CPU pressure.
+
 ## 2. `RowIterator` Discipline
 
 Every `*spanner.RowIterator` holds an underlying gRPC stream. Failing to stop it leaks streams and connections.
@@ -96,6 +112,10 @@ type Order struct {
     UpdatedAt  time.Time          `spanner:"UpdatedAt"`
 }
 ```
+
+### Analytical Queries (HTAP / Columnar Engine & Approximate Aggregates)
+- For analytical aggregations (`COUNT(DISTINCT ...)`, percentiles) over large datasets, prefer **approximate aggregate functions** (`APPROX_COUNT_DISTINCT`, etc.) when exact precision isn't required.
+- Combine **stale reads (`ExactStaleness`)**, **`DirectedReadOptions`** (targeting read-only replicas), and **`PRIORITY_LOW`** so analytical scans (and Spanner's columnar engine, when enabled) never compete with OLTP writes.
 
 ## 4. Go Types, Nullability & Commit Timestamps
 

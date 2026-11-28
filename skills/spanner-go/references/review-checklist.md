@@ -25,7 +25,9 @@ Use this checklist when reviewing PRs, commits, or diffs that touch `cloud.googl
 - [ ] **Unnecessary `ReadWriteTransaction`**: Is a read-only operation using `ReadWriteTransaction` (acquiring locks), or is a blind write using `ReadWriteTransaction` instead of `client.Apply`?
 - [ ] **Missing stale read opportunity**: Are read-heavy, staleness-tolerant queries (dashboards, feeds, analytics, background jobs) using strong reads instead of `ExactStaleness`?
 - [ ] **Lock contention inside RW transactions**: Are slow operations, unrelated reads, or wide `SELECT`s happening inside a `ReadWriteTransaction`? Are multi-row updates lacking deterministic key ordering?
-- [ ] **Missing index / full table scan**: Does a new `WHERE` or `ORDER BY` clause lack a supporting primary key prefix or secondary index? Should hot queries have a `STORING` clause for index-only scans?
+- [ ] **Unjustified Foreign Keys**: Does the PR add an enforced `FOREIGN KEY` where `INTERLEAVE IN PARENT` or application-level integrity / `NOT ENFORCED` would avoid cross-split lock checks and hidden backing indexes? Does it also add a redundant manual index on the same FK columns?
+- [ ] **Speculative or excessive secondary indexes**: Is every new `CREATE INDEX` backed by a concrete, hot query that cannot use the primary key? Does the table already have many indexes adding write amplification and mutation-limit pressure?
+- [ ] **Missing index / full table scan**: Does a new hot `WHERE` or `ORDER BY` clause lack a supporting primary key prefix or secondary index? Should hot queries have a `STORING` clause for index-only scans?
 - [ ] **N+1 queries or dynamic `IN (...)` clauses**: Is code querying Spanner inside a `for` loop instead of batching with `UNNEST(@ids)` or `KeySets`? Is it sending multiple `txn.Update` calls instead of `txn.BatchUpdate`?
 - [ ] **Mutation limit risk**: Can a single transaction (including secondary indexes and `ON DELETE CASCADE` children) exceed 80,000 mutations or 100 MB? Should a bulk update use `PartitionedUpdate` (with idempotent `WHERE`) or chunked batches?
 - [ ] **`SELECT *` usage**: Does any query use `SELECT *`, risking breakage on column additions and preventing index-only scans?
@@ -39,6 +41,9 @@ Use this checklist when reviewing PRs, commits, or diffs that touch `cloud.googl
 - [ ] **Interleaving trade-offs**: Should a tightly coupled child table be interleaved in its parent? Conversely, could an interleaved child table grow unboundedly under one parent?
 - [ ] **`FORCE_INDEX` hints**: If present, is there a documented justification?
 - [ ] **Emulator test gaps**: Do tests apply real DDL migrations, isolate database state, and avoid assuming the emulator validates concurrency/aborts or query performance?
+- [ ] **Missing tags / priority on hot or background paths**: Do critical queries/transactions set low-cardinality `RequestTag`/`TransactionTag` for Query Insights, and do background jobs set `PRIORITY_LOW` (and `DirectedReadOptions` where appropriate)?
+- [ ] **`BatchWrite` partial failures & idempotency**: Does any `client.BatchWrite` call check `r.Status` / `r.Indexes` for every response and use idempotent mutations?
+- [ ] **Proto Bundle hygiene**: Are proto bundles kept < 500 KiB, with all nested message types declared in `CREATE PROTO BUNDLE` and no lossy `PROTO -> STRING -> PROTO` casts?
 
 ## Feature-Specific Checks (When Applicable)
 
@@ -57,6 +62,11 @@ Use this checklist when reviewing PRs, commits, or diffs that touch `cloud.googl
 - [ ] **Over-broad `FOR ALL` or heavy `value_capture_type`**: Does the change stream watch only required tables/columns with the lightest capture mode needed?
 - [ ] **Missing `exclude_ttl_deletes = true`**: On tables with `ROW DELETION POLICY`, are TTL deletes excluded unless intentionally consumed?
 - [ ] **Custom consumer gaps**: If reading `READ_<StreamName>` in Go instead of Dataflow, does it handle `child_partitions_record`, checkpoint `heartbeat_record`, and process records idempotently?
+
+### Full-Text & Vector Search
+- [ ] **Missing `IS NOT NULL` on vector column**: Does every ANN vector search query include `WHERE <EmbeddingCol> IS NOT NULL` and match the index's `distance_type`?
+- [ ] **Client-side hybrid merge**: Are FTS + vector searches merged in Go instead of using server-side hybrid/fusion SQL?
+- [ ] **Non-hidden `TOKENLIST` columns**: Are generated `TOKENLIST` columns marked `HIDDEN`?
 
 ---
 

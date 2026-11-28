@@ -52,11 +52,21 @@ CREATE TABLE Orders (
 - **`ON DELETE CASCADE` vs `ON DELETE NO ACTION`**: Choose explicitly. `CASCADE` is convenient but deleting a parent with tens of thousands of children can hit transaction mutation limits (80,000 mutations / 100 MB).
 - **`INTERLEAVE IN` (without `PARENT`)**: Gives physical co-location without foreign-key existence enforcement or cascade semantics.
 
+### Foreign Keys vs. Interleaving
+Foreign Keys carry higher runtime cost in Spanner than in single-node databases (Postgres/MySQL), so they require clear justification:
+- **Distributed write & lock cost**: Enforced FKs add cross-split reads/lock checks on referenced parent rows during writes and deletes, increasing tail latency and abort rates on hot parent rows.
+- **Hidden backing indexes**: Spanner automatically creates backing indexes for FK columns when no suitable index exists, adding write amplification, storage, and mutation-limit consumption.
+- **Choosing the right approach**:
+  1. Use **`INTERLEAVE IN PARENT`** for true parent-child hierarchies (gives co-location *and* lifecycle integrity without cross-split hops).
+  2. Consider **application-level integrity** (or `NOT ENFORCED` for informational constraints) on high-write tables where cross-split lock checks are undesirable.
+  3. Use an **enforced Foreign Key** (`ON DELETE CASCADE`, `ON DELETE SET NULL`, or `ON DELETE NO ACTION`) when database-level referential integrity is genuinely required across non-interleaved tables and the write/lock overhead is acceptable. Avoid adding a redundant manual secondary index that duplicates an FK's backing index.
+
 ## 3. Secondary Indexes
 
-Secondary indexes are stored as separate tables sorted by the indexed columns — **they can hotspot just like primary keys**.
+Secondary indexes are stored as separate distributed tables sorted by the indexed columns — **they can hotspot just like primary keys**, and every write to an indexed row must update both the base table and every index (often across splits via 2PC).
 
 ### Index Best Practices
+- **Justify each index with a concrete query**: Avoid adding indexes speculatively "just in case". Every secondary index should serve a concrete query whose scan cost cannot be met by the primary key or interleaving.
 - **Avoid indexing raw monotonic timestamps** on high-write tables. Prefix with a high-cardinality column (e.g., `(CustomerId, CreatedAt DESC)`), or use a sharded index key.
 - **Use `STORING` for index-only scans**: If a query selects a few non-key columns, include them in `STORING (...)` to avoid expensive back-joins to the base table.
   ```sql
@@ -123,3 +133,12 @@ Spanner DDL is online (non-blocking for most operations), but breaking schema ch
 - **Batch DDL statements** in a single `UpdateDatabaseDdl` call when creating multiple related tables/indexes — Spanner processes them together more efficiently.
 - **Avoid running large DDL backfills (new indexes on huge tables) during peak traffic** — index creation consumes CPU on the instance.
 - **Never change a primary key in place**: Spanner does not support altering primary keys; create a new table, dual-write, backfill, cut over reads, and drop the old table.
+
+## 6. Proto Bundles, FGAC & Geo-Partitioning
+
+- **Proto Bundles (`CREATE PROTO BUNDLE`)**:
+  - Keep individual proto bundles **under 500 KiB** (5 MiB hard limit) to avoid query/memory overhead.
+  - Explicitly declare **all nested message types** referenced by columns or DML inside `CREATE PROTO BUNDLE`.
+  - Avoid `PROTO -> STRING -> PROTO` round-trips — unknown fields are dropped or unparseable in text format.
+- **Fine-Grained Access Control (FGAC)**: Use database roles (`CREATE ROLE`, `GRANT SELECT/INSERT/UPDATE/DELETE`) and row deletion/view restrictions for least-privilege service accounts (including queue and change stream permissions).
+- **Geo-Partitioning / Instance Partitions**: For strict data-residency requirements, partition rows by a placement key into regional instance partitions rather than running separate databases, and keep queries scoped to the placement key to avoid cross-region fan-out.

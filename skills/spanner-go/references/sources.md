@@ -60,6 +60,22 @@
 - Manage change streams (DDL, retention, capture types): https://cloud.google.com/spanner/docs/change-streams/manage
 - Build change stream readers (Dataflow & API): https://cloud.google.com/spanner/docs/change-streams/use-dataflow
 
+### Full-Text, Vector & Hybrid Search ([search-and-vector.md](./search-and-vector.md))
+- Full-text search overview: https://cloud.google.com/spanner/docs/full-text-search/overview
+- Vector search (KNN & ANN): https://cloud.google.com/spanner/docs/find-approximate-nearest-neighbors
+- Hybrid search patterns: https://cloud.google.com/spanner/docs/full-text-search/hybrid-search
+
+### Observability, BatchWrite, Directed Reads, Proto & FGAC
+- Request & transaction tags: https://cloud.google.com/spanner/docs/introspection/troubleshooting-with-tags
+- Request priorities: https://cloud.google.com/spanner/docs/request-priorities
+- Directed reads: https://cloud.google.com/spanner/docs/directed-reads
+- BatchWrite API: https://cloud.google.com/spanner/docs/dml-versus-mutations#batch-write
+- Isolation levels (Serializable & Repeatable Read): https://cloud.google.com/spanner/docs/isolation-levels
+- Foreign keys: https://cloud.google.com/spanner/docs/foreign-keys/overview
+- Proto bundles: https://cloud.google.com/spanner/docs/reference/standard-sql/protocol-buffers
+- Fine-grained access control: https://cloud.google.com/spanner/docs/fgac-about
+- Geo-partitioning: https://cloud.google.com/spanner/docs/geo-partitioning
+
 ## Refresh Checklist
 
 When updating this skill after new upstream releases:
